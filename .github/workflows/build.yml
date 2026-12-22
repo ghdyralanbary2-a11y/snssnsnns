@@ -1,0 +1,245 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "17"}
+      - uses: subosito/flutter-action@v2
+        with: {flutter-version: "3.29.2", channel: stable}
+      - run: pip install "flet[all]==0.28.3" pillow
+
+      - name: Create app
+        env:
+          API_ID: ${{ secrets.API_ID || '37385843' }}
+          API_HASH: ${{ secrets.API_HASH || '996d40aa1fab817cfdb55dcb32fe1cba' }}
+        run: |
+          mkdir -p app/assets && cd app
+          printf 'API_ID=%s\nAPI_HASH="%s"\n' "$API_ID" "$API_HASH" > config.py
+          printf 'flet==0.28.3\ntelethon==1.40.0\n' > requirements.txt
+
+          cat > icon.py <<'EOF'
+          from PIL import Image, ImageDraw
+          im = Image.new("RGB", (1024, 1024), "#0f1117")
+          d = ImageDraw.Draw(im)
+          d.ellipse((112, 112, 912, 912), fill="#8c1c13", outline="#d4a017", width=55)
+          d.ellipse((205, 205, 819, 819), outline="#d4a017", width=14)
+          d.line([(330, 730), (512, 290), (694, 730)], fill="#f0c14b", width=85, joint="curve")
+          im.save("assets/icon.png")
+          EOF
+          python icon.py && rm icon.py
+
+          cat > main.py <<'EOF'
+          import asyncio, os, re
+          import flet as ft
+          from telethon import TelegramClient, errors
+          from telethon.tl.functions.messages import CheckChatInviteRequest
+          from config import API_ID, API_HASH
+
+          MIN_SECONDS = 60
+          GOLD = "#d4a017"
+
+          def digits(t):
+              t = (t or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+              return re.sub(r"\D", "", t)
+
+          def phone_number(t):
+              n = digits(t)
+              if n.startswith("00"):
+                  n = n[2:]
+              if n.startswith("07") and len(n) == 11:
+                  n = "964" + n[1:]
+              return "+" + n
+
+          async def main(page: ft.Page):
+              page.title = "بو هزاع"
+              page.rtl = True
+              page.theme_mode = ft.ThemeMode.DARK
+              page.theme = ft.Theme(color_scheme_seed=GOLD)
+              page.bgcolor = "#0f1117"
+              page.scroll = ft.ScrollMode.AUTO
+              data = os.getenv("FLET_APP_STORAGE_DATA", ".")
+              client = TelegramClient(os.path.join(data, "user"), API_ID, API_HASH)
+              st = {"phone": None, "hash": None, "task": None}
+              store = page.client_storage
+
+              info = ft.Text("", color=GOLD)
+              def say(t):
+                  info.value = t
+                  page.update()
+
+              def field(label, **kw):
+                  return ft.TextField(label=label, border_radius=14, **kw)
+
+              msg = field("اكتب رسالتك", multiline=True, min_lines=6, max_lines=12,
+                          value=await store.get_async("msg") or "")
+              group = field("رابط أو معرف المجموعة", value=await store.get_async("group") or "")
+              secs = field(f"عدد الثواني (أقل شي {MIN_SECONDS})",
+                           value=await store.get_async("secs") or "3600",
+                           keyboard_type=ft.KeyboardType.NUMBER)
+              phone = field("رقم الهاتف (964...)", keyboard_type=ft.KeyboardType.PHONE)
+              code = field("الكود", visible=False)
+              password = field("كلمة السر (التحقق بخطوتين)", password=True,
+                               can_reveal_password=True, visible=False)
+
+              async def online():
+                  if not client.is_connected():
+                      await client.connect()
+
+              def guard(fn):
+                  async def wrapped(e):
+                      try:
+                          await online()
+                          await fn()
+                      except errors.FloodWaitError as x:
+                          say(f"تيليجرام يطلب تنتظر {x.seconds} ثانية")
+                      except errors.PhoneNumberInvalidError:
+                          say("الرقم غير صحيح")
+                      except errors.PhoneCodeInvalidError:
+                          say("الكود غلط")
+                      except errors.PhoneCodeExpiredError:
+                          code.visible = False
+                          say("انتهى الكود، اطلب كود جديد")
+                      except errors.PasswordHashInvalidError:
+                          say("كلمة السر غلط")
+                      except (ConnectionError, OSError):
+                          say("ماكو اتصال بالإنترنت")
+                      except Exception as x:
+                          say(f"خطأ: {x}")
+                  return wrapped
+
+              async def done():
+                  me = await client.get_me()
+                  code.visible = password.visible = False
+                  code.value = password.value = ""
+                  say(f"مسجل دخول: {me.first_name} ✅")
+
+              async def send_code():
+                  if await client.is_user_authorized():
+                      return await done()
+                  st["phone"] = phone_number(phone.value)
+                  r = await client.send_code_request(st["phone"])
+                  st["hash"] = r.phone_code_hash
+                  code.visible = True
+                  say("وصلك الكود على تيليجرام")
+
+              async def login():
+                  if await client.is_user_authorized():
+                      return await done()
+                  if password.visible:
+                      await client.sign_in(password=password.value)
+                  else:
+                      if not st["hash"]:
+                          return say("اطلب الكود أولاً")
+                      try:
+                          await client.sign_in(st["phone"], digits(code.value),
+                                               phone_code_hash=st["hash"])
+                      except errors.SessionPasswordNeededError:
+                          password.visible = True
+                          return say("أدخل كلمة السر واضغط دخول")
+                  await done()
+
+              def stop():
+                  if st["task"] and not st["task"].done():
+                      st["task"].cancel()
+
+              async def logout():
+                  stop()
+                  if await client.is_user_authorized():
+                      await client.log_out()
+                  say("تم تسجيل الخروج")
+
+              async def find_chat(ref):
+                  ref = ref.strip()
+                  m = re.search(r"(?:t\.me/\+|joinchat/)([\w-]+)", ref)
+                  if m:
+                      r = await client(CheckChatInviteRequest(m[1]))
+                      if not getattr(r, "chat", None):
+                          raise ValueError("انضم للمجموعة أولاً")
+                      return r.chat
+                  return await client.get_entity(ref)
+
+              async def poster(chat, text, wait):
+                  count = 0
+                  while True:
+                      try:
+                          await online()
+                          await client.send_message(chat, text)
+                          count += 1
+                          say(f"شغال ✅ المرسل: {count}")
+                      except errors.FloodWaitError as x:
+                          await asyncio.sleep(x.seconds)
+                      except Exception as x:
+                          return say(f"توقف النشر: {x}")
+                      await asyncio.sleep(wait)
+
+              async def start():
+                  if not await client.is_user_authorized():
+                      return say("سجل دخول أولاً")
+                  wait = int(digits(secs.value) or 0)
+                  if not msg.value.strip() or not group.value.strip():
+                      return say("اكتب الرسالة وحدد المجموعة")
+                  if wait < MIN_SECONDS:
+                      return say(f"أقل فاصل {MIN_SECONDS} ثانية")
+                  chat = await find_chat(group.value)
+                  if not (await client.get_permissions(chat, "me")).is_admin:
+                      return say("لازم تكون مشرف بالمجموعة")
+                  await store.set_async("msg", msg.value)
+                  await store.set_async("group", group.value)
+                  await store.set_async("secs", str(wait))
+                  stop()
+                  st["task"] = asyncio.create_task(poster(chat, msg.value, wait))
+
+              async def halt(e):
+                  stop()
+                  say("متوقف ⏹")
+
+              def button(text, fn, icon):
+                  return ft.FilledButton(text, icon=icon, on_click=fn, height=50)
+
+              tabs = [
+                  [msg, button("ابدأ الإرسال", guard(start), ft.Icons.SEND),
+                   button("إيقاف", halt, ft.Icons.STOP)],
+                  [group, secs, ft.Text("الإعدادات تنحفظ عند بدء الإرسال")],
+                  [phone, button("إرسال الكود", guard(send_code), ft.Icons.SMS),
+                   code, password, button("دخول", guard(login), ft.Icons.LOGIN),
+                   button("خروج", guard(logout), ft.Icons.LOGOUT)],
+              ]
+              views = [ft.Column(c, spacing=14, visible=i == 0,
+                                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+                       for i, c in enumerate(tabs)]
+
+              def switch(e):
+                  for i, v in enumerate(views):
+                      v.visible = i == page.navigation_bar.selected_index
+                  page.update()
+
+              page.navigation_bar = ft.NavigationBar(on_change=switch, destinations=[
+                  ft.NavigationBarDestination(icon=ft.Icons.SEND, label="الرسالة"),
+                  ft.NavigationBarDestination(icon=ft.Icons.SETTINGS, label="الإعدادات"),
+                  ft.NavigationBarDestination(icon=ft.Icons.PERSON, label="تسجيل")])
+              page.add(ft.SafeArea(ft.Column([
+                  ft.Row([ft.Icon(ft.Icons.SHIELD, color=GOLD, size=36),
+                          ft.Text("بو هزاع", size=28, weight=ft.FontWeight.BOLD)]),
+                  *views, info], spacing=16)))
+
+          ft.app(target=main, assets_dir="assets")
+          EOF
+          python -m py_compile main.py
+
+      - name: Build APK
+        working-directory: app
+        run: flet build apk --project abuhazza --org com.abuhazza --product "بو هزاع" --source-packages pyaes -v
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abu-hazza-apk
+          path: app/build/apk/*.apk
+          if-no-files-found: error
